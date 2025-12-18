@@ -12,6 +12,7 @@ import { verifyRefreshToken } from '../../utils/token';
 import crypto from 'crypto';
 import PasswordResetEmail from '../../utils/PasswordResetEmail';
 import { OAuth2Client } from 'google-auth-library';
+import { authenticator } from 'otplib';
 
 const registerHandler = async (req: Request, res: Response) => {
    try {
@@ -115,7 +116,7 @@ const loginHandler = async (req: Request, res: Response) => {
             errors: z.treeifyError(result.error),
          });
       }
-      const { email, password } = result.data;
+      const { email, password, twoFactorCode } = result.data;
       const normalizedEmail = email.toLowerCase().trim();
       const user = await User.findOne({ email: normalizedEmail });
       if (!user) {
@@ -130,6 +131,28 @@ const loginHandler = async (req: Request, res: Response) => {
       // if (!user.isEmailVerified) {
       //    return res.status(403).json({ message: 'Email not verified' });
       // }
+      if (user.twoFactorEnabled) {
+         if (
+            !twoFactorCode ||
+            twoFactorCode.length !== 6 ||
+            !/^\d{6}$/.test(twoFactorCode) ||
+            typeof twoFactorCode !== 'string'
+         ) {
+            return res
+               .status(401)
+               .json({ message: 'Two-factor code required' });
+         }
+         if (!user.twoFactorSecret) {
+            return res.status(500).json({
+               message: 'Two-factor authentication not properly set up',
+            });
+         }
+         
+         const isValidCode = authenticator.check(twoFactorCode, user.twoFactorSecret);
+         if (!isValidCode) {
+            return res.status(401).json({ message: 'Invalid two-factor code' });
+         }
+      }
 
       const accessToken = generateAccessToken(
          user._id.toString(),
@@ -414,6 +437,72 @@ const googleAuthCallbackHandler = async (req: Request, res: Response) => {
    }
 };
 
+const twoFASetupHandler = async (req: Request, res: Response) => {
+   const authReq = req as any;
+   const authUser = authReq.user;
+
+   if (!authUser) {
+      return res.status(401).json({ message: 'Not authenticated' });
+   }
+
+   try {
+      const user = await User.findById(authUser.id);
+      if (!user) {
+         return res.status(404).json({ message: 'User not found' });
+      }
+
+      const secret = authenticator.generateSecret();
+      const issuer = 'MyApp';
+      const otpauth = authenticator.keyuri(user.email, issuer, secret);
+      user.twoFactorSecret = secret;
+      user.twoFactorEnabled = false; // Initially disabled, enable after verification
+      await user.save();
+      return res.status(200).json({ message: '2FA setup successful', otpauth });
+   } catch (error) {
+      return res.status(500).json({ message: 'Internal server error' });
+   }
+};
+
+const twoFactorVerifyHandler = async (req: Request, res: Response) => {
+   const authReq = req as any;
+   const authUser = authReq.user;
+   if (!authUser) {
+      return res.status(401).json({ message: 'Not authenticated' });
+   }
+   const { twoFactorCode } = req.body as { twoFactorCode?: string };
+   if (
+      !twoFactorCode ||
+      twoFactorCode.length !== 6 ||
+      !/^\d{6}$/.test(twoFactorCode) ||
+      typeof twoFactorCode !== 'string'
+   ) {
+      return res.status(400).json({ message: 'Invalid two-factor code' });
+   }
+   try {
+      const user = await User.findById(authUser.id);
+      if (!user) {
+         return res.status(404).json({ message: 'User not found' });
+      }
+      if (!user.twoFactorSecret) {
+         return res
+            .status(400)
+            .json({ message: '2FA not set up for this user' });
+      }
+      const isValid = authenticator.check(twoFactorCode, user.twoFactorSecret);
+
+      if (!isValid) {
+         return res.status(400).json({ message: 'Invalid two-factor code' });
+      }
+      user.twoFactorEnabled = true;
+      await user.save();
+      return res
+         .status(200)
+         .json({ message: 'Two-factor authentication verified successfully' });
+   } catch (error) {
+      return res.status(500).json({ message: 'Internal server error' });
+   }
+};
+
 export {
    registerHandler,
    verifyEmailHandler,
@@ -424,4 +513,6 @@ export {
    resetPasswordHandler,
    googleAuthStartHandler,
    googleAuthCallbackHandler,
+   twoFASetupHandler,
+   twoFactorVerifyHandler,
 };
